@@ -33,7 +33,7 @@ follow these instructions to use `cmdstanr` instead of `rstan` as the backend:
 ```r
 # R
 # We recommend running this is a fresh R session or restarting your current session
-install.packages(c("cmdstanr", "posterior"), repos = c("https://mc-stan.org/r-packages/", getOption("repos")))
+install.packages(c("cmdstanr", "posterior"), repos = c("https://stan-dev.r-universe.dev", getOption("repos")))
 
 # If you haven't installed cmdstan before, run:
 cmdstanr::install_cmdstan()
@@ -68,4 +68,8 @@ After installation, you can [get started!](quick_start.html#python-api)
 
 ### Anaconda
 
-Prophet can also be installed through conda-forge: `conda install -c conda-forge prophet`.
+Prophet can also be installed through conda-forge.
+
+```bash
+conda install -c conda-forge prophet
+```

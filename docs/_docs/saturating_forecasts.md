@@ -119,3 +119,4 @@ fig = m.plot(fcst)
 
 
 To use a logistic growth trend with a saturating minimum, a maximum capacity must also be specified.
+

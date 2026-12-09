@@ -2,7 +2,7 @@
 requires = [
   "setuptools>=64",
   "wheel",
-  "cmdstanpy>=1.0.4",
+  "cmdstanpy>=1.3.2",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -11,17 +11,14 @@ name = "prophet"
 dynamic = ["version"]
 description = "Automatic Forecasting Procedure"
 readme = "README.md"
-requires-python = ">=3.7"
+requires-python = ">=3.10"
 dependencies = [
-  "cmdstanpy>=1.0.4",
-  "numpy>=1.15.4",
-  "matplotlib>=2.0.0",
-  "pandas>=1.0.4",
-  "LunarCalendar>=0.0.9",
-  "convertdate>=2.1.2",
-  "holidays>=0.14.2",
-  "python-dateutil>=2.8.0",
-  "tqdm>=4.36.1",
+  "cmdstanpy>=1.3.2",
+  "numpy>=1.21.6",
+  "matplotlib>=3.5.3",
+  "pandas>=1.3.5",
+  "holidays>=0.25,<1",
+  "tqdm>=4.63.2",
 ]
 authors = [
   {name = "Sean J. Taylor", email = "sjtz@pm.me"},
@@ -34,11 +31,12 @@ license = {text = "MIT"}
 classifiers = [
   "Programming Language :: Python",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.7",
-  "Programming Language :: Python :: 3.8",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
@@ -47,8 +45,11 @@ dev = [
   "wheel",
   "pytest",
   "jupyterlab",
+  "ipywidgets",
   "nbconvert",
   "plotly",
+  "pyrefly==0.50.0",
+  "pdoc",
 ]
 parallel = [
   "dask[dataframe]",
@@ -56,6 +57,14 @@ parallel = [
 ]
 
 [project.urls]
-homepage = "https://facebook.github.io/prophet/"
-documentation = "https://facebook.github.io/prophet/"
-repository = "https://github.com/facebook/prophet"
+Homepage = "https://meta.github.io/prophet/"
+Documentation = "https://meta.github.io/prophet/"
+Repository = "https://github.com/facebook/prophet"
+
+[tool.pytest.ini_options]
+testpaths = ["prophet/tests"]
+
+[tool.pyrefly]
+project-includes = ["prophet"]
+project-excludes = ["prophet/tests"]  # todo: 131 errors
+python-version = "3.10"

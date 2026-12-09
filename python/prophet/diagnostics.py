@@ -1,23 +1,68 @@
-# -*- coding: utf-8 -*-
 # Copyright (c) Facebook, Inc. and its affiliates.
 
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-from __future__ import absolute_import, division, print_function
+from __future__ import annotations
 
 import logging
 from tqdm.auto import tqdm
 from copy import deepcopy
 import concurrent.futures
+import multiprocessing
+import sys
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger('prophet')
+from prophet.metrics import (  # noqa: F401 – re-exported for backward compatibility
+    PERFORMANCE_METRICS,
+    coverage,
+    mae,
+    mape,
+    mdape,
+    mse,
+    performance_metrics,
+    register_performance_metric,
+    rmse,
+    rolling_mean_by_h,
+    rolling_median_by_h,
+    smape,
+)
+
+if TYPE_CHECKING:
+    from typing import (
+        Any,
+        Callable,
+        Iterable,
+        Protocol,
+        TypeVar,
+        type_check_only,
+    )
+
+    import dask.distributed as dd
+
+    from .forecaster import Prophet
+
+    _ModelT = TypeVar('_ModelT', bound=Prophet)
+
+    _PerformanceMetricT = TypeVar("_PerformanceMetricT", bound=Callable[..., Any])
+
+    @type_check_only
+    class _SupportsMap(Protocol):
+        def map(self, __f: Callable[..., object], *its: Iterable[object]) -> Any: ...
 
 
-def generate_cutoffs(df, horizon, initial, period):
+logger: logging.Logger = logging.getLogger('prophet')
+
+
+def generate_cutoffs(
+    df: pd.DataFrame,
+    horizon: pd.Timedelta,
+    initial: pd.Timedelta,
+    period: pd.Timedelta,
+) -> list[pd.Timestamp]:
     """Generate cutoff dates
 
     Parameters
@@ -31,6 +76,10 @@ def generate_cutoffs(df, horizon, initial, period):
     -------
     list of pd.Timestamp
     """
+    # Each pass subtracts `period` from the cutoff, so anything but a positive
+    # period leaves it where it was and the loop below never terminates.
+    if period <= pd.Timedelta(0):
+        raise ValueError('period must be positive.')
     # Last cutoff is 'latest date in data - horizon' date
     cutoff = df['ds'].max() - horizon
     if cutoff < df['ds'].min():
@@ -58,7 +107,16 @@ def generate_cutoffs(df, horizon, initial, period):
     return list(reversed(result))
 
 
-def cross_validation(model, horizon, period=None, initial=None, parallel=None, cutoffs=None, disable_tqdm=False):
+def cross_validation(
+    model: Prophet,
+    horizon: str | pd.Timedelta,
+    period: str | pd.Timedelta | None = None,
+    initial: str | pd.Timedelta | None = None,
+    parallel: Literal["processes", "threads", "dask"] | _SupportsMap | None = None,
+    cutoffs: list[pd.Timestamp] | None = None,
+    disable_tqdm: bool = False,
+    extra_output_columns: str | list[str] | None = None,
+) -> pd.DataFrame:
     """Cross-Validation for time series.
 
     Computes forecasts from historical cutoff points, which user can input.
@@ -81,21 +139,19 @@ def cross_validation(model, horizon, period=None, initial=None, parallel=None, c
     cutoffs: list of pd.Timestamp specifying cutoffs to be used during
         cross validation. If not provided, they are generated as described
         above.
-    parallel : {None, 'processes', 'threads', 'dask', object}
-    disable_tqdm: if True it disables the progress bar that would otherwise show up when parallel=None
-
+    parallel: {None, 'processes', 'threads', 'dask', object}
         How to parallelize the forecast computation. By default no parallelism
         is used.
 
-        * None : No parallelism.
-        * 'processes' : Parallelize with concurrent.futures.ProcessPoolExectuor.
-        * 'threads' : Parallelize with concurrent.futures.ThreadPoolExecutor.
+        * None: No parallelism.
+        * 'processes': Parallelize with concurrent.futures.ProcessPoolExecutor.
+        * 'threads': Parallelize with concurrent.futures.ThreadPoolExecutor.
             Note that some operations currently hold Python's Global Interpreter
             Lock, so parallelizing with threads may be slower than training
             sequentially.
         * 'dask': Parallelize with Dask.
            This requires that a dask.distributed Client be created.
-        * object : Any instance with a `.map` method. This method will
+        * object: Any instance with a `.map` method. This method will
           be called with :func:`single_cutoff_forecast` and a sequence of
           iterables where each element is the tuple of arguments to pass to
           :func:`single_cutoff_forecast`
@@ -110,26 +166,35 @@ def cross_validation(model, horizon, period=None, initial=None, parallel=None, c
                      ]
                      return results
 
+    disable_tqdm: if True it disables the progress bar that would otherwise show up when parallel=None
+    extra_output_columns: A String or List of Strings e.g. 'trend' or ['trend'].
+         Additional columns to 'yhat' and 'ds' to be returned in output.
+
     Returns
     -------
     A pd.DataFrame with the forecast, actual value and cutoff.
     """
-    
+
     if model.history is None:
         raise Exception('Model has not been fit. Fitting the model provides contextual parameters for cross validation.')
-    
+
     df = model.history.copy().reset_index(drop=True)
     horizon = pd.Timedelta(horizon)
-
     predict_columns = ['ds', 'yhat']
+
     if model.uncertainty_samples:
         predict_columns.extend(['yhat_lower', 'yhat_upper'])
-        
-    # Identify largest seasonality period
+
+    if extra_output_columns is not None:
+        if isinstance(extra_output_columns, str):
+            extra_output_columns = [extra_output_columns]
+        predict_columns.extend([c for c in extra_output_columns if c not in predict_columns])
+
+    # Identify the largest seasonality period
     period_max = 0.
     for s in model.seasonalities.values():
         period_max = max(period_max, s['period'])
-    seasonality_dt = pd.Timedelta(str(period_max) + ' days')    
+    seasonality_dt = pd.Timedelta(str(period_max) + ' days')
 
     if cutoffs is None:
         # Set period
@@ -145,15 +210,15 @@ def cross_validation(model, horizon, period=None, initial=None, parallel=None, c
         cutoffs = generate_cutoffs(df, horizon, initial, period)
     else:
         # add validation of the cutoff to make sure that the min cutoff is strictly greater than the min date in the history
-        if min(cutoffs) <= df['ds'].min(): 
+        if min(cutoffs) <= df['ds'].min():
             raise ValueError("Minimum cutoff value is not strictly greater than min date in history")
         # max value of cutoffs is <= (end date minus horizon)
-        end_date_minus_horizon = df['ds'].max() - horizon 
-        if max(cutoffs) > end_date_minus_horizon: 
+        end_date_minus_horizon = df['ds'].max() - horizon
+        if max(cutoffs) > end_date_minus_horizon:
             raise ValueError("Maximum cutoff value is greater than end date minus horizon, no value for cross-validation remaining")
         initial = cutoffs[0] - df['ds'].min()
-        
-    # Check if the initial window 
+
+    # Check if the initial window
     # (that is, the amount of time between the start of the history and the first cutoff)
     # is less than the maximum seasonality period
     if initial < seasonality_dt:
@@ -168,7 +233,11 @@ def cross_validation(model, horizon, period=None, initial=None, parallel=None, c
         if parallel == "threads":
             pool = concurrent.futures.ThreadPoolExecutor()
         elif parallel == "processes":
-            pool = concurrent.futures.ProcessPoolExecutor()
+            if sys.platform.startswith("win") or sys.platform == "darwin":
+                ctx = multiprocessing.get_context("spawn")
+            else:
+                ctx = multiprocessing.get_context("forkserver")
+            pool = concurrent.futures.ProcessPoolExecutor(mp_context=ctx)
         elif parallel == "dask":
             try:
                 from dask.distributed import get_client
@@ -176,6 +245,7 @@ def cross_validation(model, horizon, period=None, initial=None, parallel=None, c
                 raise ImportError("parallel='dask' requires the optional "
                                   "dependency dask.") from e
             pool = get_client()
+            # get_client() returns a client managed by the caller.
             # delay df and model to avoid large objects in task graph.
             df, model = pool.scatter([df, model])
         elif hasattr(parallel, "map"):
@@ -190,24 +260,37 @@ def cross_validation(model, horizon, period=None, initial=None, parallel=None, c
         iterables = zip(*iterables)
 
         logger.info("Applying in parallel with %s", pool)
-        predicts = pool.map(single_cutoff_forecast, *iterables)
-        if parallel == "dask":
-            # convert Futures to DataFrames
-            predicts = pool.gather(predicts)
+        try:
+            predicts = pool.map(single_cutoff_forecast, *iterables)
+            if parallel == "dask":
+                # convert Futures to DataFrames
+                predicts = cast("dd.Client", pool).gather(predicts)
+        finally:
+            if (
+                parallel in ("threads", "processes")
+                and isinstance(pool, concurrent.futures.Executor)
+            ):
+                pool.shutdown(wait=True)
 
     else:
         predicts = [
-            single_cutoff_forecast(df, model, cutoff, horizon, predict_columns) 
+            single_cutoff_forecast(df, model, cutoff, horizon, predict_columns)
             for cutoff in (tqdm(cutoffs) if not disable_tqdm else cutoffs)
         ]
 
     # Combine all predicted pd.DataFrame into one pd.DataFrame
-    return pd.concat(predicts, axis=0).reset_index(drop=True)
+    return pd.concat(cast("Iterable[Any]", predicts), axis=0).reset_index(drop=True)
 
 
-def single_cutoff_forecast(df, model, cutoff, horizon, predict_columns):
+def single_cutoff_forecast(
+    df: pd.DataFrame,
+    model: Prophet,
+    cutoff: pd.Timestamp,
+    horizon: pd.Timedelta,
+    predict_columns: list[str],
+) -> pd.DataFrame:
     """Forecast for single cutoff. Used in cross validation function
-    when evaluating for multiple cutoffs either sequentially or in parallel .
+    when evaluating for multiple cutoffs either sequentially or in parallel.
 
     Parameters
     ----------
@@ -250,8 +333,13 @@ def single_cutoff_forecast(df, model, cutoff, horizon, predict_columns):
         props['condition_name']
         for props in m.seasonalities.values()
         if props['condition_name'] is not None])
+    # Multiple seasonalities can share the same condition column.
+    columns = list(dict.fromkeys(columns))
     yhat = m.predict(df[index_predicted][columns])
     # Merge yhat(predicts), y(df, original data) and cutoff
+
+    assert m.stan_backend
+    m.stan_backend.cleanup()
 
     return pd.concat([
         yhat[predict_columns],
@@ -260,14 +348,14 @@ def single_cutoff_forecast(df, model, cutoff, horizon, predict_columns):
     ], axis=1)
 
 
-def prophet_copy(m, cutoff=None):
+def prophet_copy(m: _ModelT, cutoff: pd.Timestamp | None = None) -> _ModelT:
     """Copy Prophet object
 
     Parameters
     ----------
     m: Prophet model.
     cutoff: pd.Timestamp or None, default None.
-        cuttoff Timestamp for changepoints member variable.
+        cutoff Timestamp for changepoints member variable.
         changepoints are only retained if 'changepoints <= cutoff'
 
     Returns
@@ -282,6 +370,7 @@ def prophet_copy(m, cutoff=None):
         if cutoff is not None:
             # Filter change points '< cutoff'
             last_history_date = max(m.history['ds'][m.history['ds'] <= cutoff])
+            assert changepoints is not None
             changepoints = changepoints[changepoints < last_history_date]
     else:
         changepoints = None
@@ -297,6 +386,7 @@ def prophet_copy(m, cutoff=None):
         weekly_seasonality=False,
         daily_seasonality=False,
         holidays=m.holidays,
+        holidays_mode=m.holidays_mode,
         seasonality_mode=m.seasonality_mode,
         seasonality_prior_scale=m.seasonality_prior_scale,
         changepoint_prior_scale=m.changepoint_prior_scale,
@@ -308,342 +398,13 @@ def prophet_copy(m, cutoff=None):
             m.stan_backend.get_type() if m.stan_backend is not None
             else None
         ),
+        scaling=m.scaling,
     )
     m2.extra_regressors = deepcopy(m.extra_regressors)
     m2.seasonalities = deepcopy(m.seasonalities)
     m2.country_holidays = deepcopy(m.country_holidays)
+    m2.fit_kwargs = deepcopy(m.fit_kwargs)
     return m2
 
 
-def performance_metrics(df, metrics=None, rolling_window=0.1, monthly=False):
-    """Compute performance metrics from cross-validation results.
 
-    Computes a suite of performance metrics on the output of cross-validation.
-    By default the following metrics are included:
-    'mse': mean squared error
-    'rmse': root mean squared error
-    'mae': mean absolute error
-    'mape': mean absolute percent error
-    'mdape': median absolute percent error
-    'smape': symmetric mean absolute percentage error
-    'coverage': coverage of the upper and lower intervals
-
-    A subset of these can be specified by passing a list of names as the
-    `metrics` argument.
-
-    Metrics are calculated over a rolling window of cross validation
-    predictions, after sorting by horizon. Averaging is first done within each
-    value of horizon, and then across horizons as needed to reach the window
-    size. The size of that window (number of simulated forecast points) is
-    determined by the rolling_window argument, which specifies a proportion of
-    simulated forecast points to include in each window. rolling_window=0 will
-    compute it separately for each horizon. The default of rolling_window=0.1
-    will use 10% of the rows in df in each window. rolling_window=1 will
-    compute the metric across all simulated forecast points. The results are
-    set to the right edge of the window.
-
-    If rolling_window < 0, then metrics are computed at each datapoint with no
-    averaging (i.e., 'mse' will actually be squared error with no mean).
-
-    The output is a dataframe containing column 'horizon' along with columns
-    for each of the metrics computed.
-
-    Parameters
-    ----------
-    df: The dataframe returned by cross_validation.
-    metrics: A list of performance metrics to compute. If not provided, will
-        use ['mse', 'rmse', 'mae', 'mape', 'mdape', 'smape', 'coverage'].
-    rolling_window: Proportion of data to use in each rolling window for
-        computing the metrics. Should be in [0, 1] to average.
-    monthly: monthly=True will compute horizons as numbers of calendar months 
-        from the cutoff date, starting from 0 for the cutoff month.
-
-    Returns
-    -------
-    Dataframe with a column for each metric, and column 'horizon'
-    """
-    valid_metrics = ['mse', 'rmse', 'mae', 'mape', 'mdape', 'smape', 'coverage']
-    if metrics is None:
-        metrics = valid_metrics
-    if ('yhat_lower' not in df or 'yhat_upper' not in df) and ('coverage' in metrics):
-        metrics.remove('coverage')
-    if len(set(metrics)) != len(metrics):
-        raise ValueError('Input metrics must be a list of unique values')
-    if not set(metrics).issubset(set(valid_metrics)):
-        raise ValueError(
-            'Valid values for metrics are: {}'.format(valid_metrics)
-        )
-    df_m = df.copy()
-    if monthly:
-        df_m['horizon'] = df_m['ds'].dt.to_period('M').astype(int) - df_m['cutoff'].dt.to_period('M').astype(int)
-    else:
-        df_m['horizon'] = df_m['ds'] - df_m['cutoff']
-    df_m.sort_values('horizon', inplace=True)
-    if 'mape' in metrics and df_m['y'].abs().min() < 1e-8:
-        logger.info('Skipping MAPE because y close to 0')
-        metrics.remove('mape')
-    if len(metrics) == 0:
-        return None
-    w = int(rolling_window * df_m.shape[0])
-    if w >= 0:
-        w = max(w, 1)
-        w = min(w, df_m.shape[0])
-    # Compute all metrics
-    dfs = {}
-    for metric in metrics:
-        dfs[metric] = eval(metric)(df_m, w)
-    res = dfs[metrics[0]]
-    for i in range(1, len(metrics)):
-        res_m = dfs[metrics[i]]
-        assert np.array_equal(res['horizon'].values, res_m['horizon'].values)
-        res[metrics[i]] = res_m[metrics[i]]
-    return res
-
-
-def rolling_mean_by_h(x, h, w, name):
-    """Compute a rolling mean of x, after first aggregating by h.
-
-    Right-aligned. Computes a single mean for each unique value of h. Each
-    mean is over at least w samples.
-
-    Parameters
-    ----------
-    x: Array.
-    h: Array of horizon for each value in x.
-    w: Integer window size (number of elements).
-    name: Name for metric in result dataframe
-
-    Returns
-    -------
-    Dataframe with columns horizon and name, the rolling mean of x.
-    """
-    # Aggregate over h
-    df = pd.DataFrame({'x': x, 'h': h})
-    df2 = (
-        df.groupby('h').agg(['sum', 'count']).reset_index().sort_values('h')
-    )
-    xs = df2['x']['sum'].values
-    ns = df2['x']['count'].values
-    hs = df2.h.values
-
-    trailing_i = len(df2) - 1
-    x_sum = 0
-    n_sum = 0
-    # We don't know output size but it is bounded by len(df2)
-    res_x = np.empty(len(df2))
-
-    # Start from the right and work backwards
-    for i in range(len(df2) - 1, -1, -1):
-        x_sum += xs[i]
-        n_sum += ns[i]
-        while n_sum >= w:
-            # Include points from the previous horizon. All of them if still
-            # less than w, otherwise weight the mean by the difference
-            excess_n = n_sum - w
-            excess_x = excess_n * xs[i] / ns[i]
-            res_x[trailing_i] = (x_sum - excess_x)/ w
-            x_sum -= xs[trailing_i]
-            n_sum -= ns[trailing_i]
-            trailing_i -= 1
-
-    res_h = hs[(trailing_i + 1):]
-    res_x = res_x[(trailing_i + 1):]
-
-    return pd.DataFrame({'horizon': res_h, name: res_x})
-    
-
-
-def rolling_median_by_h(x, h, w, name):
-    """Compute a rolling median of x, after first aggregating by h.
-
-    Right-aligned. Computes a single median for each unique value of h. Each
-    median is over at least w samples.
-
-    For each h where there are fewer than w samples, we take samples from the previous h,
-    moving backwards. (In other words, we ~ assume that the x's are shuffled within each h.)
-
-    Parameters
-    ----------
-    x: Array.
-    h: Array of horizon for each value in x.
-    w: Integer window size (number of elements).
-    name: Name for metric in result dataframe
-
-    Returns
-    -------
-    Dataframe with columns horizon and name, the rolling median of x.
-    """
-    # Aggregate over h
-    df = pd.DataFrame({'x': x, 'h': h})
-    grouped = df.groupby('h')
-    df2 = grouped.size().reset_index().sort_values('h')
-    hs = df2['h']
-
-    res_h = []
-    res_x = []
-    # Start from the right and work backwards
-    i = len(hs) - 1
-    while i >= 0:
-        h_i = hs[i]
-        xs = grouped.get_group(h_i).x.tolist()
-
-        # wrap in array so this works if h is pandas Series with custom index or numpy array
-        next_idx_to_add = np.array(h == h_i).argmax() - 1
-        while (len(xs) < w) and (next_idx_to_add >= 0):
-            # Include points from the previous horizon. All of them if still
-            # less than w, otherwise just enough to get to w.
-            xs.append(x[next_idx_to_add])
-            next_idx_to_add -= 1
-        if len(xs) < w:
-            # Ran out of points before getting enough.
-            break
-        res_h.append(hs[i])
-        res_x.append(np.median(xs))
-        i -= 1
-    res_h.reverse()
-    res_x.reverse()
-    return pd.DataFrame({'horizon': res_h, name: res_x})
-
-
-# The functions below specify performance metrics for cross-validation results.
-# Each takes as input the output of cross_validation, and returns the statistic
-# as a dataframe, given a window size for rolling aggregation.
-
-
-def mse(df, w):
-    """Mean squared error
-
-    Parameters
-    ----------
-    df: Cross-validation results dataframe.
-    w: Aggregation window size.
-
-    Returns
-    -------
-    Dataframe with columns horizon and mse.
-    """
-    se = (df['y'] - df['yhat']) ** 2
-    if w < 0:
-        return pd.DataFrame({'horizon': df['horizon'], 'mse': se})
-    return rolling_mean_by_h(
-        x=se.values, h=df['horizon'].values, w=w, name='mse'
-    )
-
-
-def rmse(df, w):
-    """Root mean squared error
-
-    Parameters
-    ----------
-    df: Cross-validation results dataframe.
-    w: Aggregation window size.
-
-    Returns
-    -------
-    Dataframe with columns horizon and rmse.
-    """
-    res = mse(df, w)
-    res['mse'] = np.sqrt(res['mse'])
-    res.rename({'mse': 'rmse'}, axis='columns', inplace=True)
-    return res
-
-
-def mae(df, w):
-    """Mean absolute error
-
-    Parameters
-    ----------
-    df: Cross-validation results dataframe.
-    w: Aggregation window size.
-
-    Returns
-    -------
-    Dataframe with columns horizon and mae.
-    """
-    ae = np.abs(df['y'] - df['yhat'])
-    if w < 0:
-        return pd.DataFrame({'horizon': df['horizon'], 'mae': ae})
-    return rolling_mean_by_h(
-        x=ae.values, h=df['horizon'].values, w=w, name='mae'
-    )
-
-
-def mape(df, w):
-    """Mean absolute percent error
-
-    Parameters
-    ----------
-    df: Cross-validation results dataframe.
-    w: Aggregation window size.
-
-    Returns
-    -------
-    Dataframe with columns horizon and mape.
-    """
-    ape = np.abs((df['y'] - df['yhat']) / df['y'])
-    if w < 0:
-        return pd.DataFrame({'horizon': df['horizon'], 'mape': ape})
-    return rolling_mean_by_h(
-        x=ape.values, h=df['horizon'].values, w=w, name='mape'
-    )
-
-
-def mdape(df, w):
-    """Median absolute percent error
-
-    Parameters
-    ----------
-    df: Cross-validation results dataframe.
-    w: Aggregation window size.
-
-    Returns
-    -------
-    Dataframe with columns horizon and mdape.
-    """
-    ape = np.abs((df['y'] - df['yhat']) / df['y'])
-    if w < 0:
-        return pd.DataFrame({'horizon': df['horizon'], 'mdape': ape})
-    return rolling_median_by_h(
-        x=ape.values, h=df['horizon'], w=w, name='mdape'
-    )
-
-
-def smape(df, w):
-    """Symmetric mean absolute percentage error
-    based on Chen and Yang (2004) formula
-
-    Parameters
-    ----------
-    df: Cross-validation results dataframe.
-    w: Aggregation window size.
-
-    Returns
-    -------
-    Dataframe with columns horizon and smape.
-    """
-    sape = np.abs(df['y'] - df['yhat']) / ((np.abs(df['y']) + np.abs(df['yhat'])) / 2)
-    if w < 0:
-        return pd.DataFrame({'horizon': df['horizon'], 'smape': sape})
-    return rolling_mean_by_h(
-        x=sape.values, h=df['horizon'].values, w=w, name='smape'
-    )
-
-
-def coverage(df, w):
-    """Coverage
-
-    Parameters
-    ----------
-    df: Cross-validation results dataframe.
-    w: Aggregation window size.
-
-    Returns
-    -------
-    Dataframe with columns horizon and coverage.
-    """
-    is_covered = (df['y'] >= df['yhat_lower']) & (df['y'] <= df['yhat_upper'])
-    if w < 0:
-        return pd.DataFrame({'horizon': df['horizon'], 'coverage': is_covered})
-    return rolling_mean_by_h(
-        x=is_covered.values, h=df['horizon'].values, w=w, name='coverage'
-    )

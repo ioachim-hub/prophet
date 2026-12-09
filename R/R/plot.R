@@ -435,7 +435,7 @@ add_changepoints_to_plot <- function(m, threshold = 0.01, cp_color = "red",
 #' @param uncertainty Optional boolean indicating if the uncertainty interval for yhat
 #'  should be plotted, which will only be done if x$uncertainty.samples > 0. Must be
 #'  present in fcst as yhat_lower and yhat_upper.
-#' @param ... additional arguments passed to dygraph::dygraph
+#' @param ... additional arguments passed to dygraphs::dygraph
 #' @importFrom dplyr "%>%"
 #' @return A dygraph plot.
 #'
@@ -470,7 +470,7 @@ dyplot.prophet <- function(x, fcst, uncertainty=TRUE,
     forecastCols <- c('yhat')
   }
   # convert to xts for easier date handling by dygraph
-  dfTS <- xts::xts(df %>% dplyr::select_(.dots=colsToKeep), order.by = df$ds)
+  dfTS <- xts::xts(df %>% dplyr::select(dplyr::all_of(colsToKeep)), order.by = df$ds)
 
   # base plot
   dyBase <- dygraphs::dygraph(dfTS, ...)
@@ -535,6 +535,8 @@ plot_cross_validation_metric <- function(df_cv, metric, rolling_window=0.1) {
   df_h <- performance_metrics(
     df_cv, metrics = metric, rolling_window = rolling_window
   )
+  df_none[[metric]] <- as.numeric(df_none[[metric]])
+  df_h[[metric]] <- as.numeric(df_h[[metric]])
 
   # Better plotting of difftime
   # Target ~10 ticks

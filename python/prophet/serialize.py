@@ -1,49 +1,45 @@
-# -*- coding: utf-8 -*-
 # Copyright (c) Facebook, Inc. and its affiliates.
 
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-from __future__ import absolute_import, division, print_function
+from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
 from io import StringIO
 import json
-from pathlib import Path
+from typing import Any, Final
 
 import numpy as np
 import pandas as pd
 
+from prophet.__version__ import __version__
 from prophet.forecaster import Prophet
 
-about = {}
-here = Path(__file__).parent.resolve()
-with open(here / "__version__.py", "r") as f:
-    exec(f.read(), about)
-
-SIMPLE_ATTRIBUTES = [
+SIMPLE_ATTRIBUTES: Final[list[str]] = [
     'growth', 'n_changepoints', 'specified_changepoints', 'changepoint_range',
     'yearly_seasonality', 'weekly_seasonality', 'daily_seasonality',
     'seasonality_mode', 'seasonality_prior_scale', 'changepoint_prior_scale',
     'holidays_prior_scale', 'mcmc_samples', 'interval_width', 'uncertainty_samples',
-    'y_scale', 'logistic_floor', 'country_holidays', 'component_modes'
+    'y_scale', 'y_min', 'scaling', 'logistic_floor', 'country_holidays', 'component_modes',
+    'holidays_mode'
 ]
 
-PD_SERIES = ['changepoints', 'history_dates', 'train_holiday_names']
+PD_SERIES: Final[list[str]] = ["changepoints", "history_dates", "train_holiday_names"]
 
-PD_TIMESTAMP = ['start']
+PD_TIMESTAMP: Final[list[str]] = ["start"]
 
-PD_TIMEDELTA = ['t_scale']
+PD_TIMEDELTA: Final[list[str]] = ["t_scale"]
 
-PD_DATAFRAME = ['holidays', 'history', 'train_component_cols']
+PD_DATAFRAME: Final[list[str]] = ["holidays", "history", "train_component_cols"]
 
-NP_ARRAY = ['changepoints_t']
+NP_ARRAY: Final[list[str]] = ["changepoints_t"]
 
-ORDEREDDICT = ['seasonalities', 'extra_regressors']
+ORDEREDDICT: Final[list[str]] = ["seasonalities", "extra_regressors"]
 
 
-def model_to_dict(model):
+def model_to_dict(model: Prophet) -> dict[str, Any]:
     """Convert a Prophet model to a dictionary suitable for JSON serialization.
 
     Model must be fitted. Skips Stan objects that are not needed for predict.
@@ -67,6 +63,8 @@ def model_to_dict(model):
     model_dict = {
         attribute: getattr(model, attribute) for attribute in SIMPLE_ATTRIBUTES
     }
+    if isinstance(model.changepoint_range, tuple):
+        model_dict['changepoint_range'] = [str(date) for date in model.changepoint_range]
     # Handle attributes of non-core types
     for attribute in PD_SERIES:
         if getattr(model, attribute) is None:
@@ -87,10 +85,27 @@ def model_to_dict(model):
     for attribute in NP_ARRAY:
         model_dict[attribute] = getattr(model, attribute).tolist()
     for attribute in ORDEREDDICT:
-        model_dict[attribute] = [
-            list(getattr(model, attribute).keys()),
-            getattr(model, attribute),
-        ]
+        if attribute == 'extra_regressors':
+            cleaned = OrderedDict()
+            for name, props in getattr(model, attribute).items():
+                props_copy = deepcopy({
+                    k: v for k, v in props.items() if k != 'predictor'
+                })
+                predictor = props.get('predictor')
+                props_copy['predictor'] = (
+                    model_to_dict(predictor)
+                    if predictor is not None else None
+                )
+                cleaned[name] = props_copy
+            model_dict[attribute] = [
+                list(cleaned.keys()),
+                cleaned,
+            ]
+        else:
+            model_dict[attribute] = [
+                list(getattr(model, attribute).keys()),
+                getattr(model, attribute),
+            ]
     # Other attributes with special handling
     # fit_kwargs -> Transform any numpy types before serializing.
     # They do not need to be transformed back on deserializing.
@@ -106,11 +121,11 @@ def model_to_dict(model):
     # Params (Dict[str, np.ndarray])
     model_dict['params'] = {k: v.tolist() for k, v in model.params.items()}
     # Attributes that are skipped: stan_fit, stan_backend
-    model_dict['__prophet_version'] = about["__version__"]
+    model_dict["__prophet_version"] = __version__
     return model_dict
 
 
-def model_to_json(model):
+def model_to_json(model: Prophet) -> str:
     """Serialize a Prophet model to json string.
 
     Model must be fitted. Skips Stan objects that are not needed for predict.
@@ -129,7 +144,17 @@ def model_to_json(model):
     return json.dumps(model_json)
 
 
-def model_from_dict(model_dict):
+def _handle_simple_attributes_backwards_compat(model_dict: dict[str, Any]) -> None:
+    """Handle backwards compatibility for SIMPLE_ATTRIBUTES."""
+    # prophet<1.1.5: handle scaling parameters introduced in #2470
+    if 'scaling' not in model_dict:
+        model_dict['scaling'] = 'absmax'
+        model_dict['y_min'] = 0.
+    # prophet<1.1.5: handle holidays_mode parameter introduced in #2477
+    if 'holidays_mode' not in model_dict:
+        model_dict['holidays_mode'] = model_dict['seasonality_mode']
+
+def model_from_dict(model_dict: dict[str, Any]) -> Prophet:
     """Recreate a Prophet model from a dictionary.
 
     Recreates models that were converted with model_to_dict.
@@ -144,8 +169,12 @@ def model_from_dict(model_dict):
     """
     model = Prophet()  # We will overwrite all attributes set in init anyway
     # Simple types
+    _handle_simple_attributes_backwards_compat(model_dict)
     for attribute in SIMPLE_ATTRIBUTES:
         setattr(model, attribute, model_dict[attribute])
+    if isinstance(model.changepoint_range, list):
+        start, end = model.changepoint_range
+        model.changepoint_range = (pd.Timestamp(start), pd.Timestamp(end))
     for attribute in PD_SERIES:
         if model_dict[attribute] is None:
             setattr(model, attribute, None)
@@ -157,7 +186,8 @@ def model_from_dict(model_dict):
                 s = s.dt.tz_localize(None)
             setattr(model, attribute, s)
     for attribute in PD_TIMESTAMP:
-        setattr(model, attribute, pd.Timestamp.utcfromtimestamp(model_dict[attribute]).tz_localize(None))
+        pd_ts = pd.Timestamp.fromtimestamp(model_dict[attribute], tz="UTC").tz_localize(None)
+        setattr(model, attribute, pd_ts)
     for attribute in PD_TIMEDELTA:
         setattr(model, attribute, pd.Timedelta(seconds=model_dict[attribute]))
     for attribute in PD_DATAFRAME:
@@ -177,6 +207,12 @@ def model_from_dict(model_dict):
         od = OrderedDict()
         for key in key_list:
             od[key] = unordered_dict[key]
+        if attribute == 'extra_regressors':
+            for name, props in od.items():
+                predictor = props.get('predictor')
+                if isinstance(predictor, dict):
+                    props['predictor'] = model_from_dict(predictor)
+                    props['predictor']._regressor_name = name
         setattr(model, attribute, od)
     # Other attributes with special handling
     # fit_kwargs
@@ -189,7 +225,7 @@ def model_from_dict(model_dict):
     return model
 
 
-def model_from_json(model_json):
+def model_from_json(model_json: str) -> Prophet:
     """Deserialize a Prophet model from json string.
 
     Deserializes models that were serialized with model_to_json.
